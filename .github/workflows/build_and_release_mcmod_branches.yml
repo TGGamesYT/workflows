@@ -1,0 +1,578 @@
+name: Build Minecraft Mod (all branches)
+
+# Builds every branch of the calling repository (or a chosen subset) and uploads all the
+# jars to ONE GitHub release. Same detection / build / jar collection as
+# build_and_release_mcmod.yml, run once per branch.
+
+on:
+  workflow_call:
+    inputs:
+      only_branches:
+        description: "Build only these branches (comma or space separated, * wildcards allowed). Empty = every branch."
+        type: string
+        required: false
+        default: ""
+      exclude_branches:
+        description: "Skip these branches (comma or space separated, * wildcards allowed)."
+        type: string
+        required: false
+        default: ""
+
+jobs:
+  branches:
+    name: List branches
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.pick.outputs.matrix }}
+    steps:
+      - name: Pick branches to build
+        id: pick
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ONLY: ${{ inputs.only_branches }}
+          EXCLUDE: ${{ inputs.exclude_branches }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t ALL < <(gh api "repos/${GITHUB_REPOSITORY}/branches" --paginate --jq '.[].name')
+          read -ra ONLY_P <<< "$(echo "$ONLY" | tr ',' ' ')"
+          read -ra EXCL_P <<< "$(echo "$EXCLUDE" | tr ',' ' ')"
+
+          matches() {  # matches <branch> <patterns...>
+            local b="$1"; shift
+            for p in "$@"; do
+              [[ "$b" == $p ]] && return 0
+            done
+            return 1
+          }
+
+          PICKED=()
+          for b in "${ALL[@]}"; do
+            if [ ${#ONLY_P[@]} -gt 0 ] && ! matches "$b" "${ONLY_P[@]}"; then continue; fi
+            if [ ${#EXCL_P[@]} -gt 0 ] && matches "$b" "${EXCL_P[@]}"; then continue; fi
+            PICKED+=("$b")
+          done
+
+          echo "Branches: ${ALL[*]}"
+          echo "Building: ${PICKED[*]:-(none)}"
+          if [ ${#PICKED[@]} -eq 0 ]; then
+            echo "::error::No branch left to build (only='$ONLY', exclude='$EXCLUDE')"
+            exit 1
+          fi
+          echo "matrix=$(printf '%s\n' "${PICKED[@]}" | jq -R . | jq -cs .)" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.branch }}
+    needs: branches
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: ${{ fromJSON(needs.branches.outputs.matrix) }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.branch }}
+
+      - name: Verify this is a Minecraft mod
+        id: detect
+        run: |
+          MANIFESTS=$(find . -maxdepth 5 \
+            \( -name "fabric.mod.json" \
+            -o -name "quilt.mod.json" \
+            -o -name "mods.toml" \
+            -o -name "neoforge.mods.toml" \) \
+            -not -path "*/build/*" \
+            -not -path "*/.gradle/*" \
+            -not -path "*/run/*" \
+            2>/dev/null)
+
+          if [ -z "$MANIFESTS" ]; then
+            echo "::error::This does not appear to be a Minecraft mod."
+            exit 1
+          fi
+
+          echo "Found manifests:"
+          echo "$MANIFESTS"
+
+          MULTILOADER="false"
+          while IFS= read -r m; do
+            rel="${m#./}"
+            top="${rel%%/*}"
+            case "$top" in
+              fabric|forge|neoforge|quilt|fabric-loader)
+                MULTILOADER="true"
+                break
+                ;;
+            esac
+          done <<< "$MANIFESTS"
+
+          echo "multiloader=$MULTILOADER" >> $GITHUB_OUTPUT
+          if [ "$MULTILOADER" = "true" ]; then
+            echo "Detected multi-loader mod project"
+          else
+            echo "Detected single-loader mod project"
+          fi
+
+      - name: Detect Java version
+        id: java_ver
+        run: |
+          FILE=$(find . -maxdepth 3 -name "build.gradle*" | head -n1)
+
+          if [ -z "$FILE" ]; then
+            echo "version=21" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          VER=$(grep -E "VERSION_[0-9]+" "$FILE" | head -n1 | sed -E 's/.*VERSION_([0-9]+).*/\1/')
+
+          [ -z "$VER" ] && VER=$(grep -E "release *= *[0-9]+" "$FILE" | head -n1 | sed -E 's/.*release *= *([0-9]+).*/\1/')
+
+          [ -z "$VER" ] && VER=$(grep -iE "(target)?java_?version *= *[0-9]+" "$FILE" | head -n1 | sed -E 's/.*= *([0-9]+).*/\1/')
+
+          [ -z "$VER" ] && VER=$(grep -E "JavaLanguageVersion\.of\([0-9]+\)" "$FILE" | head -n1 | sed -E 's/.*of\(([0-9]+)\).*/\1/')
+
+          if [ -z "$VER" ]; then
+            VER=21
+          fi
+
+          echo "Detected Java version: $VER"
+          echo "version=$VER" >> $GITHUB_OUTPUT
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ steps.java_ver.outputs.version }}
+
+      - name: Read mod info from gradle files
+        id: mod_info
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set +e
+
+          lookup_in_props() {
+            local key="$1"
+            local file="$2"
+            [ -f "$file" ] || { echo ""; return; }
+            local val
+            val=$(grep "^${key}[[:space:]]*=" "$file" 2>/dev/null | head -n1 | cut -d'=' -f2- | tr -d ' \r')
+            echo "$val"
+          }
+
+          find_props_for_key() {
+            local key="$1"
+            local start_file="$2"
+            local dir
+            dir=$(dirname "$start_file")
+            local check_dirs=()
+            while [ "$dir" != "." ] && [ "$dir" != "/" ] && [ -n "$dir" ]; do
+              check_dirs+=("$dir")
+              dir=$(dirname "$dir")
+            done
+            check_dirs+=(".")
+
+            for d in "${check_dirs[@]}"; do
+              local props="$d/gradle.properties"
+              if [ -f "$props" ]; then
+                if grep -q "^${key}[[:space:]]*=" "$props" 2>/dev/null; then
+                  echo "${props}:${key}"
+                  return
+                fi
+              fi
+            done
+          }
+
+          lookup_key() {
+            local key="$1"
+            local gradle_file="$2"
+            local source
+            source=$(find_props_for_key "$key" "$gradle_file")
+            if [ -n "$source" ]; then
+              local file="${source%:*}"
+              lookup_in_props "$key" "$file"
+            fi
+          }
+
+          extract_field() {
+            local field_pattern="$1"
+            local file="$2"
+            local line
+            line=$(grep -E "^[[:space:]]*(${field_pattern})[[:space:]]*=" "$file" 2>/dev/null | head -n1)
+            [ -z "$line" ] && return
+
+            local literal
+            literal=$(echo "$line" | sed -nE "s/^[[:space:]]*(${field_pattern})[[:space:]]*=[[:space:]]*[\"']([^\"']+)[\"'].*/\2/p")
+            if [ -n "$literal" ]; then
+              echo "LITERAL:$literal"
+              return
+            fi
+
+            local key
+            key=$(echo "$line" | sed -nE "s/^[[:space:]]*(${field_pattern})[[:space:]]*=[[:space:]]*(project\.)?([A-Za-z_][A-Za-z0-9_]*).*/\3/p")
+            if [ -n "$key" ]; then
+              echo "KEY:$key"
+            fi
+          }
+
+          resolve_field() {
+            local field_pattern="$1"
+            shift
+            local files=("$@")
+            for f in "${files[@]}"; do
+              [ -f "$f" ] || continue
+              local result
+              result=$(extract_field "$field_pattern" "$f")
+              [ -z "$result" ] && continue
+              if [[ "$result" == LITERAL:* ]]; then
+                echo "${result#LITERAL:}"
+                return
+              fi
+              if [[ "$result" == KEY:* ]]; then
+                local k="${result#KEY:}"
+                local v
+                v=$(lookup_key "$k" "$f")
+                if [ -n "$v" ]; then
+                  echo "$v"
+                  return
+                fi
+              fi
+            done
+          }
+
+          locate_version_source() {
+            local files=("$@")
+            for f in "${files[@]}"; do
+              [ -f "$f" ] || continue
+              local result
+              result=$(extract_field "version" "$f")
+              if [[ "$result" == KEY:* ]]; then
+                local k="${result#KEY:}"
+                local source
+                source=$(find_props_for_key "$k" "$f")
+                if [ -n "$source" ]; then
+                  echo "$source"
+                  return
+                fi
+              fi
+            done
+          }
+
+          CANDIDATES=()
+          for d in fabric neoforge forge quilt common .; do
+            for ext in build.gradle build.gradle.kts; do
+              [ -f "$d/$ext" ] && CANDIDATES+=("$d/$ext")
+            done
+          done
+
+          if [ ${#CANDIDATES[@]} -eq 0 ]; then
+            echo "::error::No build.gradle files found"
+            exit 1
+          fi
+
+          echo "Searching gradle files: ${CANDIDATES[*]}"
+
+          BASE_VERSION=$(resolve_field "version" "${CANDIDATES[@]}")
+          NAME=$(resolve_field "archivesName|archivesBaseName|archives_base_name" "${CANDIDATES[@]}")
+
+          if [ -z "$BASE_VERSION" ]; then
+            for props in gradle.properties */gradle.properties; do
+              [ -f "$props" ] || continue
+              for k in mod_version version mcef_version; do
+                v=$(lookup_in_props "$k" "$props")
+                if [ -n "$v" ]; then
+                  BASE_VERSION="$v"
+                  break 2
+                fi
+              done
+            done
+          fi
+          if [ -z "$NAME" ]; then
+            for props in gradle.properties */gradle.properties; do
+              [ -f "$props" ] || continue
+              for k in archives_base_name mod_id; do
+                v=$(lookup_in_props "$k" "$props")
+                if [ -n "$v" ]; then
+                  NAME="$v"
+                  break 2
+                fi
+              done
+            done
+          fi
+
+          # Fallback 1: derive name from maven_group (last segment)
+          if [ -z "$NAME" ]; then
+            for props in gradle.properties */gradle.properties; do
+              [ -f "$props" ] || continue
+              MG=$(lookup_in_props "maven_group" "$props")
+              if [ -n "$MG" ]; then
+                NAME="${MG##*.}"
+                echo "Derived NAME from maven_group: $NAME"
+                break
+              fi
+            done
+          fi
+
+          # Fallback 2: derive name from group (last segment)
+          if [ -z "$NAME" ]; then
+            for props in gradle.properties */gradle.properties; do
+              [ -f "$props" ] || continue
+              G=$(lookup_in_props "group" "$props" | tr -d "\"'")
+              if [ -n "$G" ]; then
+                NAME="${G##*.}"
+                echo "Derived NAME from group: $NAME"
+                break
+              fi
+            done
+          fi
+
+          # Fallback 3: use the repository name
+          if [ -z "$NAME" ] && [ -n "$GITHUB_REPOSITORY" ]; then
+            NAME="${GITHUB_REPOSITORY##*/}"
+            echo "Derived NAME from repository name: $NAME"
+          fi
+
+          if [ -z "$NAME" ] || [ -z "$BASE_VERSION" ]; then
+            echo "::error::Failed to resolve mod name/version"
+            echo "  NAME='$NAME'"
+            echo "  VERSION='$BASE_VERSION'"
+            exit 1
+          fi
+
+          echo "Base version: $BASE_VERSION"
+          echo "Mod name: $NAME"
+
+          VERSION_SOURCE=$(locate_version_source "${CANDIDATES[@]}")
+          echo "Version source: ${VERSION_SOURCE:-(unknown)}"
+
+          VERSION="$BASE_VERSION"
+
+          echo "name=$NAME" >> $GITHUB_OUTPUT
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+
+      - name: Read Gradle version from wrapper
+        id: gradle_ver
+        run: |
+          FALLBACK="9.2.1"
+          PROPS="gradle/wrapper/gradle-wrapper.properties"
+          if [ -f "$PROPS" ]; then
+            VER=$(grep "^distributionUrl" "$PROPS" | sed -E 's/.*gradle-([0-9]+\.[0-9]+(\.[0-9]+)?)-.*/\1/')
+            [ -z "$VER" ] && VER="$FALLBACK"
+          else
+            VER="$FALLBACK"
+          fi
+          echo "version=$VER" >> $GITHUB_OUTPUT
+          echo "Using Gradle $VER"
+
+      - name: Set up Gradle
+        uses: gradle/gradle-build-action@v2
+        with:
+          gradle-version: ${{ steps.gradle_ver.outputs.version }}
+
+      - name: Build mod
+        run: gradle build
+
+      - name: Collect built jars
+        id: jars
+        run: |
+          NAME="${{ steps.mod_info.outputs.name }}"
+          VERSION="${{ steps.mod_info.outputs.version }}"
+
+          mkdir -p collected-jars
+
+          BASE_NAME=$(echo "$NAME" | sed -E 's/-(fabric|forge|neoforge|quilt)$//')
+
+          # Intermediate / non-distributable jars
+          is_intermediate() {
+            case "$1" in
+              *-sources.jar|*-dev.jar|*-dev-shadow.jar|*-shadow.jar|*-shadow-dev.jar|*-transformProductionFabric.jar|*-transformProductionForge.jar|*-transformProductionNeoForge.jar)
+                return 0
+                ;;
+            esac
+            return 1
+          }
+
+          FOUND=0
+
+          # Pass 1: strict match on name + version (original behaviour)
+          while IFS= read -r jar; do
+            base=$(basename "$jar")
+            if is_intermediate "$base"; then
+              echo "Skipping intermediate: $base"
+              continue
+            fi
+            echo "Collecting: $jar"
+            cp "$jar" collected-jars/
+            FOUND=$((FOUND+1))
+          done < <(find . -path "*/build/libs/*.jar" \
+            -not -path "*/.gradle/*" \
+            2>/dev/null | grep -E "/(${NAME}|${BASE_NAME}(-(fabric|forge|neoforge|quilt))?)[-_].*${VERSION}.*\.jar$" || true)
+
+          # Pass 2: root jar by exact name
+          if [ "$FOUND" -eq 0 ]; then
+            ROOT_JAR="build/libs/${NAME}-${VERSION}.jar"
+            if [ -f "$ROOT_JAR" ]; then
+              cp "$ROOT_JAR" collected-jars/
+              FOUND=1
+            fi
+          fi
+
+          # Pass 3: anything in build/libs that is not an intermediate jar
+          if [ "$FOUND" -eq 0 ]; then
+            echo "::warning::No jar matched ${NAME} ${VERSION}; falling back to any jar in build/libs"
+            while IFS= read -r jar; do
+              base=$(basename "$jar")
+              if is_intermediate "$base"; then
+                echo "Skipping intermediate: $base"
+                continue
+              fi
+              case "$base" in
+                *-javadoc.jar) continue ;;
+              esac
+              echo "Collecting (fallback): $jar"
+              cp "$jar" collected-jars/
+              FOUND=$((FOUND+1))
+            done < <(find . -path "*/build/libs/*.jar" -not -path "*/.gradle/*" 2>/dev/null)
+          fi
+
+          # Pass 4: last resort - everything except -sources.jar
+          if [ "$FOUND" -eq 0 ]; then
+            echo "::warning::Only intermediate jars found; taking everything except -sources.jar"
+            while IFS= read -r jar; do
+              base=$(basename "$jar")
+              case "$base" in
+                *-sources.jar|*-javadoc.jar) continue ;;
+              esac
+              echo "Collecting (last resort): $jar"
+              cp "$jar" collected-jars/
+              FOUND=$((FOUND+1))
+            done < <(find . -path "*/build/libs/*.jar" -not -path "*/.gradle/*" 2>/dev/null)
+          fi
+
+          if [ "$FOUND" -eq 0 ]; then
+            echo "::error::No jars found in any build/libs directory"
+            echo "Available jars:"
+            find . -path "*/build/libs/*.jar" -not -path "*/.gradle/*" 2>/dev/null || true
+            exit 1
+          fi
+
+          echo "Collected $FOUND jar(s):"
+          ls -la collected-jars/
+
+      - name: Record build info
+        env:
+          BRANCH: ${{ matrix.branch }}
+          NAME: ${{ steps.mod_info.outputs.name }}
+          VERSION: ${{ steps.mod_info.outputs.version }}
+        run: |
+          SAFE=$(echo "$BRANCH" | tr -c 'A-Za-z0-9._\n-' '_')
+          echo "safe=$SAFE" >> "$GITHUB_ENV"
+          mkdir -p build-info
+          {
+            echo "branch=$BRANCH"
+            echo "name=$NAME"
+            echo "version=$VERSION"
+            echo "jars=$(cd collected-jars && ls *.jar | tr '\n' ' ')"
+          } > "build-info/$SAFE.txt"
+
+      - name: Upload mod artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: minecraft-mod-${{ env.safe }}
+          path: collected-jars/
+
+      - name: Upload build info
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-info-${{ env.safe }}
+          path: build-info/
+
+  create-release:
+    name: Create GitHub Release
+    runs-on: ubuntu-latest
+    needs: build
+    # Release whatever built, even if some branches failed.
+    if: ${{ !cancelled() }}
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download mod artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: minecraft-mod-*
+          path: ./release-artifacts/
+          merge-multiple: true
+
+      - name: Download build info
+        uses: actions/download-artifact@v4
+        with:
+          pattern: build-info-*
+          path: ./build-info/
+          merge-multiple: true
+
+      - name: Pick release tag and notes
+        id: rel
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! ls release-artifacts/*.jar >/dev/null 2>&1; then
+            echo "::error::No branch built successfully; nothing to release"
+            exit 1
+          fi
+          DEFAULT=$(gh api "repos/${GITHUB_REPOSITORY}" --jq .default_branch)
+          get() { grep "^$1=" "$2" | head -n1 | cut -d'=' -f2-; }
+
+          NAME=""; DEFAULT_VER=""; FIRST_VER=""; SUFFIXES=""
+          NOTES="| Branch | Version | Files |"$'\n'"|---|---|---|"
+          for f in build-info/*.txt; do
+            b=$(get branch "$f"); v=$(get version "$f"); n=$(get name "$f"); j=$(get jars "$f")
+            [ -z "$NAME" ] && NAME="$n"
+            [ -z "$FIRST_VER" ] && FIRST_VER="$v"
+            [ "$b" = "$DEFAULT" ] && DEFAULT_VER="$v"
+            SUFFIXES+="${v#*-}"$'\n'
+            NOTES+=$'\n'"| \`$b\` | $v | ${j% } |"
+          done
+
+          # Versions like "<mc version>-<mod version>" on every branch share the part after
+          # the first '-': use that as the tag. Otherwise use the default branch's version.
+          UNIQUE=$(printf '%s' "$SUFFIXES" | sed '/^$/d' | sort -u)
+          if [ "$(printf '%s\n' "$UNIQUE" | wc -l)" -eq 1 ] && ! grep -q -- '-' <<< "$FIRST_VER" ; then
+            BASE="$FIRST_VER"
+          elif [ "$(printf '%s\n' "$UNIQUE" | wc -l)" -eq 1 ]; then
+            BASE="$UNIQUE"
+          else
+            BASE="${DEFAULT_VER:-$FIRST_VER}"
+          fi
+
+          TAG="$BASE"
+          i=1
+          while gh release view "$TAG" >/dev/null 2>&1; do
+            TAG="${BASE}.${i}"
+            i=$((i+1))
+          done
+          echo "Release tag: $TAG"
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "name=$NAME $TAG" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$NOTES" > release-notes.md
+          cat release-notes.md
+
+      - name: Create release and upload jars
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.rel.outputs.tag }}
+          name: ${{ steps.rel.outputs.name }}
+          body_path: release-notes.md
+          files: ./release-artifacts/*.jar

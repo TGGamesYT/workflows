@@ -137,18 +137,38 @@ jobs:
 
           [ -z "$VER" ] && VER=$(grep -E "JavaLanguageVersion\.of\([0-9]+\)" "$FILE" | head -n1 | sed -E 's/.*of\(([0-9]+)\).*/\1/')
 
+          if [ -z "$VER" ] && [ -f gradle.properties ]; then
+            VER=$(grep -iE "^(target_?)?java_?version *= *[0-9]+" gradle.properties | head -n1 | sed -E 's/.*= *([0-9]+).*/\1/')
+          fi
+
           if [ -z "$VER" ]; then
             VER=21
           fi
 
-          echo "Detected Java version: $VER"
-          echo "version=$VER" >> $GITHUB_OUTPUT
+          # The JDK Gradle runs on can need to be newer than the one the mod targets: e.g. a
+          # 1.21.x mod compiles for Java 21, but Gradle 9.1+ with a current Loom needs a Java 25
+          # JVM to run at all. Compiling with options.release keeps the output at the target.
+          GRADLE_VER=$(grep "^distributionUrl" gradle/wrapper/gradle-wrapper.properties 2>/dev/null | sed -E 's/.*gradle-([0-9]+)\.([0-9]+).*/\1 \2/')
+          read -r G_MAJOR G_MINOR <<< "${GRADLE_VER:-0 0}"
+          RUN="$VER"
+          if [ "$G_MAJOR" -gt 9 ] || { [ "$G_MAJOR" -eq 9 ] && [ "$G_MINOR" -ge 1 ]; }; then
+            [ "$RUN" -lt 25 ] && RUN=25
+          fi
 
+          echo "Detected Java version: $VER (Gradle runs on Java $RUN)"
+          echo "version=$VER" >> $GITHUB_OUTPUT
+          echo "runtime=$RUN" >> $GITHUB_OUTPUT
+
+      # Both JDKs are installed; the last one listed is the default (JAVA_HOME) Gradle runs on,
+      # the target one stays available to Gradle toolchains.
       - name: Set up JDK
+        id: setup_java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: ${{ steps.java_ver.outputs.version }}
+          java-version: |
+            ${{ steps.java_ver.outputs.version }}
+            ${{ steps.java_ver.outputs.runtime }}
 
       - name: Read mod info from gradle files
         id: mod_info
@@ -354,8 +374,38 @@ jobs:
 
           VERSION="$BASE_VERSION"
 
+          MC=""
+          for props in gradle.properties */gradle.properties; do
+            [ -f "$props" ] || continue
+            for k in minecraft_version mc_version; do
+              v=$(lookup_in_props "$k" "$props")
+              if [ -n "$v" ]; then MC="$v"; break 2; fi
+            done
+          done
+          [ -z "$MC" ] && [[ "$VERSION" == *-* ]] && MC="${VERSION%%-*}"
+
+          LOADERS=""
+          for l in fabric quilt forge neoforge; do
+            case "$l" in
+              fabric) pat="fabric.mod.json" ;;
+              quilt) pat="quilt.mod.json" ;;
+              forge) pat="mods.toml" ;;
+              neoforge) pat="neoforge.mods.toml" ;;
+            esac
+            if find . -maxdepth 5 -name "$pat" -not -path "*/build/*" -not -path "*/.gradle/*" -not -path "*/run/*" -not -path "*/gametest/*" | grep -q .; then
+              case "$l" in
+                fabric) LOADERS+="Fabric, " ;; quilt) LOADERS+="Quilt, " ;;
+                forge) LOADERS+="Forge, " ;; neoforge) LOADERS+="NeoForge, " ;;
+              esac
+            fi
+          done
+          LOADERS="${LOADERS%, }"
+          echo "Minecraft: ${MC:-(unknown)}, loaders: ${LOADERS:-(unknown)}"
+
           echo "name=$NAME" >> $GITHUB_OUTPUT
           echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "minecraft=$MC" >> $GITHUB_OUTPUT
+          echo "loaders=$LOADERS" >> $GITHUB_OUTPUT
 
       - name: Read Gradle version from wrapper
         id: gradle_ver
@@ -377,7 +427,10 @@ jobs:
           gradle-version: ${{ steps.gradle_ver.outputs.version }}
 
       - name: Build mod
-        run: gradle build
+        env:
+          TARGET_JAVA: ${{ steps.java_ver.outputs.version }}
+        # Let toolchains that ask for the target JDK find it among the installed ones.
+        run: gradle build "-Porg.gradle.java.installations.fromEnv=JAVA_HOME_${TARGET_JAVA}_X64"
 
       - name: Collect built jars
         id: jars
@@ -471,6 +524,8 @@ jobs:
           BRANCH: ${{ matrix.branch }}
           NAME: ${{ steps.mod_info.outputs.name }}
           VERSION: ${{ steps.mod_info.outputs.version }}
+          MC: ${{ steps.mod_info.outputs.minecraft }}
+          LOADERS: ${{ steps.mod_info.outputs.loaders }}
         run: |
           SAFE=$(echo "$BRANCH" | tr -c 'A-Za-z0-9._\n-' '_')
           echo "safe=$SAFE" >> "$GITHUB_ENV"
@@ -479,6 +534,8 @@ jobs:
             echo "branch=$BRANCH"
             echo "name=$NAME"
             echo "version=$VERSION"
+            echo "minecraft=$MC"
+            echo "loaders=$LOADERS"
             echo "jars=$(cd collected-jars && ls *.jar | tr '\n' ' ')"
           } > "build-info/$SAFE.txt"
 
@@ -497,14 +554,16 @@ jobs:
   create-release:
     name: Create GitHub Release
     runs-on: ubuntu-latest
-    needs: build
+    needs: [branches, build]
     # Release whatever built, even if some branches failed.
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && needs.branches.result == 'success' }}
     permissions:
       contents: write
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Download mod artifacts
         uses: actions/download-artifact@v4
@@ -524,6 +583,7 @@ jobs:
         id: rel
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PICKED: ${{ needs.branches.outputs.matrix }}
         shell: bash
         run: |
           set -euo pipefail
@@ -532,17 +592,15 @@ jobs:
             exit 1
           fi
           DEFAULT=$(gh api "repos/${GITHUB_REPOSITORY}" --jq .default_branch)
-          get() { grep "^$1=" "$2" | head -n1 | cut -d'=' -f2-; }
+          get() { grep "^$1=" "$2" | head -n1 | cut -d'=' -f2- || true; }
 
-          NAME=""; DEFAULT_VER=""; FIRST_VER=""; SUFFIXES=""
-          NOTES="| Branch | Version | Files |"$'\n'"|---|---|---|"
+          DEFAULT_VER=""; FIRST_VER=""; SUFFIXES=""; BUILT=""
           for f in build-info/*.txt; do
-            b=$(get branch "$f"); v=$(get version "$f"); n=$(get name "$f"); j=$(get jars "$f")
-            [ -z "$NAME" ] && NAME="$n"
+            b=$(get branch "$f"); v=$(get version "$f")
             [ -z "$FIRST_VER" ] && FIRST_VER="$v"
             [ "$b" = "$DEFAULT" ] && DEFAULT_VER="$v"
             SUFFIXES+="${v#*-}"$'\n'
-            NOTES+=$'\n'"| \`$b\` | $v | ${j% } |"
+            BUILT+="$b"$'\n'
           done
 
           # Versions like "<mc version>-<mod version>" on every branch share the part after
@@ -564,15 +622,63 @@ jobs:
           done
           echo "Release tag: $TAG"
 
+          # ---- Release notes
+          DL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          {
+            # What changed on the default branch since the last release.
+            PREV=$(gh api "repos/${GITHUB_REPOSITORY}/releases" --jq '[.[] | select(.draft | not)][0].tag_name // empty' 2>/dev/null || true)
+            git fetch --quiet origin "$DEFAULT" 2>/dev/null || true
+            RANGE="origin/$DEFAULT"
+            if [ -n "$PREV" ] && git rev-parse -q --verify "refs/tags/$PREV" >/dev/null; then
+              RANGE="$PREV..origin/$DEFAULT"
+            else
+              PREV=""
+            fi
+            mapfile -t CHANGES < <(git log --no-merges --format='%s' "$RANGE" 2>/dev/null | head -n 40)
+            if [ ${#CHANGES[@]} -gt 0 ]; then
+              echo "## What's new"
+              echo
+              for c in "${CHANGES[@]}"; do echo "- $c"; done
+              if [ -n "$PREV" ]; then
+                TOTAL=$(git rev-list --no-merges --count "$RANGE")
+                if [ "$TOTAL" -gt ${#CHANGES[@]} ]; then echo "- …and $((TOTAL - ${#CHANGES[@]})) more"; fi
+              fi
+              echo
+            fi
+
+            # Downloads, newest Minecraft version first.
+            echo "## Downloads"
+            echo
+            for f in build-info/*.txt; do
+              mc=$(get minecraft "$f"); [ -z "$mc" ] && mc="$(get branch "$f")"
+              printf '%s\t%s\n' "$mc" "$f"
+            done | sort -t$'\t' -k1,1 -V -r | while IFS=$'\t' read -r mc f; do
+              loaders=$(get loaders "$f")
+              line="- **Minecraft $mc**"
+              [ -n "$loaders" ] && line+=" ($loaders)"
+              line+=":"
+              for j in $(get jars "$f"); do line+=" [$j]($DL/$j)"; done
+              echo "$line"
+            done
+
+            # Branches that were meant to build but didn't.
+            MISSING=""
+            for b in $(jq -r '.[]' <<< "$PICKED"); do
+              grep -qxF "$b" <<< "$BUILT" || MISSING+="\`$b\`, "
+            done
+            if [ -n "$MISSING" ]; then
+              echo
+              echo "> Not in this release (the build failed): ${MISSING%, }"
+            fi
+          } > release-notes.md
+
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "name=$NAME $TAG" >> "$GITHUB_OUTPUT"
-          printf '%s\n' "$NOTES" > release-notes.md
           cat release-notes.md
 
       - name: Create release and upload jars
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.rel.outputs.tag }}
-          name: ${{ steps.rel.outputs.name }}
+          name: ${{ steps.rel.outputs.tag }}
           body_path: release-notes.md
           files: ./release-artifacts/*.jar

@@ -374,38 +374,8 @@ jobs:
 
           VERSION="$BASE_VERSION"
 
-          MC=""
-          for props in gradle.properties */gradle.properties; do
-            [ -f "$props" ] || continue
-            for k in minecraft_version mc_version; do
-              v=$(lookup_in_props "$k" "$props")
-              if [ -n "$v" ]; then MC="$v"; break 2; fi
-            done
-          done
-          [ -z "$MC" ] && [[ "$VERSION" == *-* ]] && MC="${VERSION%%-*}"
-
-          LOADERS=""
-          for l in fabric quilt forge neoforge; do
-            case "$l" in
-              fabric) pat="fabric.mod.json" ;;
-              quilt) pat="quilt.mod.json" ;;
-              forge) pat="mods.toml" ;;
-              neoforge) pat="neoforge.mods.toml" ;;
-            esac
-            if find . -maxdepth 5 -name "$pat" -not -path "*/build/*" -not -path "*/.gradle/*" -not -path "*/run/*" -not -path "*/gametest/*" | grep -q .; then
-              case "$l" in
-                fabric) LOADERS+="Fabric, " ;; quilt) LOADERS+="Quilt, " ;;
-                forge) LOADERS+="Forge, " ;; neoforge) LOADERS+="NeoForge, " ;;
-              esac
-            fi
-          done
-          LOADERS="${LOADERS%, }"
-          echo "Minecraft: ${MC:-(unknown)}, loaders: ${LOADERS:-(unknown)}"
-
           echo "name=$NAME" >> $GITHUB_OUTPUT
           echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "minecraft=$MC" >> $GITHUB_OUTPUT
-          echo "loaders=$LOADERS" >> $GITHUB_OUTPUT
 
       - name: Read Gradle version from wrapper
         id: gradle_ver
@@ -524,8 +494,6 @@ jobs:
           BRANCH: ${{ matrix.branch }}
           NAME: ${{ steps.mod_info.outputs.name }}
           VERSION: ${{ steps.mod_info.outputs.version }}
-          MC: ${{ steps.mod_info.outputs.minecraft }}
-          LOADERS: ${{ steps.mod_info.outputs.loaders }}
         run: |
           SAFE=$(echo "$BRANCH" | tr -c 'A-Za-z0-9._\n-' '_')
           echo "safe=$SAFE" >> "$GITHUB_ENV"
@@ -534,8 +502,6 @@ jobs:
             echo "branch=$BRANCH"
             echo "name=$NAME"
             echo "version=$VERSION"
-            echo "minecraft=$MC"
-            echo "loaders=$LOADERS"
             echo "jars=$(cd collected-jars && ls *.jar | tr '\n' ' ')"
           } > "build-info/$SAFE.txt"
 
@@ -623,7 +589,6 @@ jobs:
           echo "Release tag: $TAG"
 
           # ---- Release notes
-          DL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
           {
             # What changed on the default branch since the last release.
             PREV=$(gh api "repos/${GITHUB_REPOSITORY}/releases" --jq '[.[] | select(.draft | not)][0].tag_name // empty' 2>/dev/null || true)
@@ -646,28 +611,12 @@ jobs:
               echo
             fi
 
-            # Downloads, newest Minecraft version first.
-            echo "## Downloads"
-            echo
-            for f in build-info/*.txt; do
-              mc=$(get minecraft "$f"); [ -z "$mc" ] && mc="$(get branch "$f")"
-              printf '%s\t%s\n' "$mc" "$f"
-            done | sort -t$'\t' -k1,1 -V -r | while IFS=$'\t' read -r mc f; do
-              loaders=$(get loaders "$f")
-              line="- **Minecraft $mc**"
-              [ -n "$loaders" ] && line+=" ($loaders)"
-              line+=":"
-              for j in $(get jars "$f"); do line+=" [$j]($DL/$j)"; done
-              echo "$line"
-            done
-
             # Branches that were meant to build but didn't.
             MISSING=""
             for b in $(jq -r '.[]' <<< "$PICKED"); do
               grep -qxF "$b" <<< "$BUILT" || MISSING+="\`$b\`, "
             done
             if [ -n "$MISSING" ]; then
-              echo
               echo "> Not in this release (the build failed): ${MISSING%, }"
             fi
           } > release-notes.md

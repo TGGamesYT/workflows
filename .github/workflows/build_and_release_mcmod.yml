@@ -80,6 +80,15 @@ jobs:
             VER=21
           fi
 
+          # A mod can be compiled for an older Java than the one its build needs, for example with
+          # options.release = 17 and a Java 25 toolchain. Gradle before 9.1 can't run on Java 25.
+          TOOLCHAIN=$(grep -oE "JavaLanguageVersion\.of\([0-9]+\)" "$FILE" | head -n1 | grep -oE "[0-9]+" || true)
+          GRADLE_VER=$(grep "^distributionUrl" gradle/wrapper/gradle-wrapper.properties 2>/dev/null | sed -E 's/.*gradle-([0-9]+)\.([0-9]+).*/\1 \2/' || true)
+          read -r G_MAJOR G_MINOR <<< "${GRADLE_VER:-0 0}"
+          if [ "${TOOLCHAIN:-0}" -gt "$VER" ] && { [ "$G_MAJOR" -gt 9 ] || { [ "$G_MAJOR" -eq 9 ] && [ "$G_MINOR" -ge 1 ]; }; }; then
+            VER="$TOOLCHAIN"
+          fi
+
           echo "Detected Java version: $VER"
           echo "version=$VER" >> $GITHUB_OUTPUT
 
@@ -399,7 +408,23 @@ jobs:
             fi
           fi
 
-          # Pass 3: anything in build/libs that is not an intermediate jar
+          # Pass 3: a jar named after the project itself, which is Gradle's default when no base name is
+          # set. In a multi-version project, this leaves out the partial jars of the subprojects.
+          PROJECT=$(sed -nE "s/^[[:space:]]*rootProject\.name[[:space:]]*=[[:space:]]*[\"']([^\"']+)[\"'].*/\1/p" settings.gradle settings.gradle.kts 2>/dev/null | head -n1)
+          if [ "$FOUND" -eq 0 ] && [ -n "$PROJECT" ] && [ "${{ steps.detect.outputs.multiloader }}" != "true" ]; then
+            for jar in "build/libs/${PROJECT}-"*"${VERSION}"*.jar; do
+              [ -f "$jar" ] || continue
+              if is_intermediate "$jar" || [[ "$jar" == *-javadoc.jar ]]; then continue; fi
+              # an empty jar of the root project isn't the mod
+              CONTENT=$(unzip -Z1 "$jar")
+              grep -qE '^(fabric\.mod\.json|quilt\.mod\.json|META-INF/(neoforge\.)?mods\.toml)$' <<< "$CONTENT" || continue
+              echo "Collecting: $jar"
+              cp "$jar" collected-jars/
+              FOUND=$((FOUND+1))
+            done
+          fi
+
+          # Pass 4: anything in build/libs that is not an intermediate jar
           if [ "$FOUND" -eq 0 ]; then
             echo "::warning::No jar matched ${NAME} ${VERSION}; falling back to any jar in build/libs"
             while IFS= read -r jar; do
@@ -417,7 +442,7 @@ jobs:
             done < <(find . -path "*/build/libs/*.jar" -not -path "*/.gradle/*" 2>/dev/null)
           fi
 
-          # Pass 4: last resort - everything except -sources.jar
+          # Pass 5: last resort - everything except -sources.jar
           if [ "$FOUND" -eq 0 ]; then
             echo "::warning::Only intermediate jars found; taking everything except -sources.jar"
             while IFS= read -r jar; do
